@@ -1,0 +1,23 @@
+<?xml version='1.0' encoding='utf-8'?>
+<plugins>
+  <cachechk>20261223221225</cachechk>
+  <item>
+    <name>Emby Server</name>
+    <internalName>EmbyServer</internalName>
+    <category>Essentials</category>
+    <type>Entertainment</type>
+    <icon100>https://emby.media/community/uploads/inline/44692/560bd2026cb12_MB3_106_87.png</icon100>
+    <icon80>https://emby.media/community/uploads/inline/44692/560bd22372364_MB3_85_70.png</icon80>
+    <description>Emby Server Beta for QNAP x86_64 (unofficial feed)</description>
+    <developer>Emby LLC</developer>
+    <developerLink>https://emby.media/</developerLink>
+    <fwVersion>4.3.4</fwVersion>
+    <version>4.11.0.28</version>
+    <platform>
+      <platformID>TS-NASX86</platformID>
+      <location>https://github.com/MediaBrowser/Emby.Releases/releases/download/4.11.0.28/emby-server-qnap_4.11.0.28_x86_64.qpkg</location>
+    </platform>
+    <tutorialLink>https://emby.media/qnap-server.html</tutorialLink>
+    <forumLink>https://emby.media/community/</forumLink>
+  </item>
+</plugins>
