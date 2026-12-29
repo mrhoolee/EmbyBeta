@@ -1,8 +1,12 @@
-# 新建公开仓库，将本文件放入 .github/workflows/emby-beta.yml
-# 仅发布 XML，QPKG 仍由 NAS 从 Emby 官方 GitHub 下载。
+# 软件源与月度检查记录。QPKG 仍由 NAS 直接从 Emby 官方 GitHub 下载。
 name: Emby Beta for QNAP
 on:
   workflow_dispatch:
+    inputs:
+      purge:
+        description: '即使版本不变，也刷新一次 jsDelivr 缓存'
+        type: boolean
+        default: false
   schedule:
     - cron: '23 */6 * * *'
   push:
@@ -17,24 +21,34 @@ jobs:
   publish:
     if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - name: Refresh repository.xml for Intel and AMD 64-bit NAS
         env:
+          FORCE_PURGE: ${{ inputs.purge && 'yes' || 'no' }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           python3 - <<'PY'
+          import datetime, time
           import base64, json, os, re, urllib.request, urllib.error, urllib.parse
           import xml.etree.ElementTree as ET
 
           repo = os.environ["GITHUB_REPOSITORY"]
           branch = os.environ["GITHUB_REF_NAME"]
-          target = f"/repos/{repo}/contents/repository.xml"
+          contents = f"/repos/{repo}/contents/"
+          target = contents + "repository.xml"
+          status_path = contents + "STATUS.md"
+          ref = "?ref=" + urllib.parse.quote(branch, safe="")
+          run = f"https://github.com/{repo}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+          key = f"/gh/{repo}@{branch}/repository.xml"
+          feed = "https://cdn.jsdelivr.net" + key
+          now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8)))
+          month = now.strftime("%Y-%m")
           upstream = "/repos/MediaBrowser/Emby.Releases"
           def api(path, body=None):
               headers = {"Accept": "application/vnd.github+json", "User-Agent": "Emby-QNAP-Feed"}
-              if path.startswith(target):
+              if path.startswith(contents):
                   headers["Authorization"] = "Bearer " + os.environ["GH_TOKEN"]
               data = None if body is None else json.dumps(body).encode()
               if data:
@@ -49,74 +63,168 @@ jobs:
                   raise ValueError("无法识别版本号")
               return tuple(map(int, v.split(".")))
 
-          eligible = []
-          for release in api(upstream + "/releases?per_page=30"):
-              if release["draft"] or not release["prerelease"]:
-                  continue
-              if not re.search(r"\bbeta\b", release.get("name") or "", re.I):
-                  continue
-              if re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", release["tag_name"]):
-                  eligible.append(release)
-          if not eligible:
-              raise SystemExit("未找到官方 Beta，原软件源保持不变")
-          release = max(eligible, key=lambda r: numeric(r["tag_name"]))
-          version = release["tag_name"]
-          filename = f"emby-server-qnap_{version}_x86_64.qpkg"
-          url = f"https://github.com/MediaBrowser/Emby.Releases/releases/download/{version}/{filename}"
-          def matches(a):
-              return (a["name"] == filename and a["state"] == "uploaded"
-                      and a["size"] > 0 and a["browser_download_url"] == url)
-          if not any(matches(a) for a in release["assets"]):
-              for page in range(1, 6):
-                  assets = api(upstream + f"/releases/{int(release['id'])}/assets?per_page=100&page={page}")
-                  if any(matches(a) for a in assets):
+          def read_file(path):
+              try:
+                  return api(path + ref)
+              except urllib.error.HTTPError as exc:
+                  if exc.code != 404:
+                      raise
+                  return None
+
+          def write_file(path, previous, data, message):
+              body = dict(message=message, branch=branch, content=base64.b64encode(data).decode())
+              if previous:
+                  body["sha"] = previous["sha"]
+              api(path, body)
+
+          def official_feed():
+              eligible = []
+              for release in api(upstream + "/releases?per_page=30"):
+                  if release["draft"] or not release["prerelease"]:
+                      continue
+                  if not re.search(r"\bbeta\b", release.get("name") or "", re.I):
+                      continue
+                  if re.fullmatch(r"[0-9]+(?:\.[0-9]+){3}", release["tag_name"]):
+                      eligible.append(release)
+              if not eligible:
+                  raise SystemExit("未找到官方 Beta，原软件源保持不变")
+              release = max(eligible, key=lambda r: numeric(r["tag_name"]))
+              version = release["tag_name"]
+              filename = f"emby-server-qnap_{version}_x86_64.qpkg"
+              url = f"https://github.com/MediaBrowser/Emby.Releases/releases/download/{version}/{filename}"
+              def matches(a):
+                  return (a["name"] == filename and a["state"] == "uploaded"
+                          and a["size"] > 0 and a["browser_download_url"] == url)
+              if not any(matches(a) for a in release["assets"]):
+                  for page in range(1, 6):
+                      assets = api(upstream + f"/releases/{int(release['id'])}/assets?per_page=100&page={page}")
+                      if any(matches(a) for a in assets):
+                          break
+                      if len(assets) < 100:
+                          raise SystemExit("最新 Beta 暂无匹配的官方 QPKG，保留旧源")
+                  else:
+                      raise SystemExit("没有找到匹配的 QPKG")
+              root = ET.Element("plugins")
+              stamp = re.sub(r"[^0-9]", "", release["published_at"])[:14]
+              if len(stamp) != 14:
+                  raise SystemExit("无法识别发布时间")
+              ET.SubElement(root, "cachechk").text = stamp
+              item = ET.SubElement(root, "item")
+              fields = dict(name="Emby Server", internalName="EmbyServer",
+                  category="Essentials", type="Entertainment",
+                  icon100="https://emby.media/community/uploads/inline/44692/560bd2026cb12_MB3_106_87.png",
+                  icon80="https://emby.media/community/uploads/inline/44692/560bd22372364_MB3_85_70.png",
+                  description="Emby Server Beta for QNAP x86_64 (unofficial feed)",
+                  developer="Emby LLC", developerLink="https://emby.media/",
+                  fwVersion="4.3.4", version=version)
+              for k, v in fields.items():
+                  ET.SubElement(item, k).text = v
+              p = ET.SubElement(item, "platform")
+              ET.SubElement(p, "platformID").text = "TS-NASX86"
+              ET.SubElement(p, "location").text = url
+              ET.SubElement(item, "tutorialLink").text = "https://emby.media/qnap-server.html"
+              ET.SubElement(item, "forumLink").text = "https://emby.media/community/"
+              ET.indent(root)
+              content = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
+              return version, url, content
+
+          def public_get(url):
+              req = urllib.request.Request(url, headers={"User-Agent": "Emby-QNAP-Feed/2"})
+              with urllib.request.urlopen(req, timeout=15) as response:
+                  return response.read(256 * 1024)
+
+          def purge():
+              service = "https://purge.jsdelivr.net"
+              result = json.loads(public_get(service + key))
+              for delay in (2, 5, 10):
+                  if result.get("status") == "finished":
                       break
-                  if len(assets) < 100:
-                      raise SystemExit("最新 Beta 暂无匹配的官方 QPKG，保留旧源")
-              else:
-                  raise SystemExit("没有找到匹配的 QPKG")
-          root = ET.Element("plugins")
-          stamp = re.sub(r"[^0-9]", "", release["published_at"])[:14]
-          if len(stamp) != 14:
-              raise SystemExit("无法识别发布时间")
-          ET.SubElement(root, "cachechk").text = stamp
-          item = ET.SubElement(root, "item")
-          fields = dict(name="Emby Server", internalName="EmbyServer",
-              category="Essentials", type="Entertainment",
-              icon100="https://emby.media/community/uploads/inline/44692/560bd2026cb12_MB3_106_87.png",
-              icon80="https://emby.media/community/uploads/inline/44692/560bd22372364_MB3_85_70.png",
-              description="Emby Server Beta for QNAP x86_64 (unofficial feed)",
-              developer="Emby LLC", developerLink="https://emby.media/",
-              fwVersion="4.3.4", version=version)
-          for k, v in fields.items():
-              ET.SubElement(item, k).text = v
-          p = ET.SubElement(item, "platform")
-          ET.SubElement(p, "platformID").text = "TS-NASX86"
-          ET.SubElement(p, "location").text = url
-          ET.SubElement(item, "tutorialLink").text = "https://emby.media/qnap-server.html"
-          ET.SubElement(item, "forumLink").text = "https://emby.media/community/"
-          ET.indent(root)
-          content = ET.tostring(root, encoding="utf-8", xml_declaration=True) + b"\n"
-          body = dict(message="Update Emby Beta " + version, branch=branch,
-                      content=base64.b64encode(content).decode())
-          previous = None
+                  ticket = result.get("id", "")
+                  if not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", ticket):
+                      break
+                  time.sleep(delay)
+                  result = json.loads(public_get(service + "/status/" + ticket))
+              print("jsDelivr", json.dumps(result)[:1200])
+              item = result.get("paths", {}).get(key, {})
+              if item.get("throttled"):
+                  return "请求受限"
+              providers = item.get("providers") or {}
+              if result.get("status") == "finished" and providers and all(v is True for v in providers.values()):
+                  return "刷新成功"
+              return "未确认刷新"
+
+          def verify(content, refresh):
+              for delay in ((5, 12, 25) if refresh else (0,)):
+                  if delay:
+                      time.sleep(delay)
+                  try:
+                      data = public_get(feed)
+                      if data == content:
+                          return "XML 一致"
+                      print("CDN 文件与仓库不一致")
+                      outcome = "XML 尚未同步"
+                  except Exception as exc:
+                      print("CDN verification:", type(exc).__name__, str(exc)[:200])
+                      outcome = "读取失败"
+              return outcome
+
+          def monthly(record, version, result, action, cdn):
+              header = """# Emby Beta 软件源月度检查
+
+          每月记录首次检查的结果，时间为北京时间。CDN 核对只代表当次运行访问的节点。
+          查看 [最近运行记录](../../actions/workflows/emby-beta.yml) 或 [QNAP 订阅地址](FEED)。
+
+          | 月份 | 检查时间 | 版本 | 软件源 | 缓存刷新 | CDN 核对 | 详情 |
+          | --- | --- | --- | --- | --- | --- | --- |
+          """.replace("FEED", feed).replace("../../actions", f"https://github.com/{repo}/actions")
+              existing = base64.b64decode(record["content"]).decode() if record else ""
+              if existing and not existing.startswith("# Emby Beta 软件源月度检查"):
+                  raise ValueError("STATUS.md 存在其他内容，停止覆盖")
+              rows = [line for line in existing.splitlines() if re.match(r"^\| [0-9]{4}-[0-9]{2} \|", line)]
+              if any(line.startswith(f"| {month} |") for line in rows):
+                  return
+              row = f"| {month} | {now:%Y-%m-%d %H:%M} | {version} | {result} | {action} | {cdn} | [日志]({run}) |"
+              data = header + "\n".join([row] + rows) + "\n"
+              write_file(status_path, record, data.encode(), "Record Emby Beta check " + month)
+
+          record = read_file(status_path)
+          version, result, action, cdn = "—", "检查未完成", "未请求", "未核对"
+          url = None
           try:
-              previous = api(target + "?ref=" + urllib.parse.quote(branch, safe=""))
-          except urllib.error.HTTPError as exc:
-              if exc.code != 404:
-                  raise
-          if previous:
-              old = base64.b64decode(previous["content"])
-              if numeric(ET.fromstring(old).findtext("item/version", "")) > numeric(version):
+              version, url, content = official_feed()
+              previous = read_file(target)
+              old = base64.b64decode(previous["content"]) if previous else None
+              if old and numeric(ET.fromstring(old).findtext("item/version", "")) > numeric(version):
                   raise SystemExit("拒绝下调软件源中的版本")
-              body["sha"] = previous["sha"]
-          if not previous or old != content:
-              api(target, body)
-              print("已提交 repository.xml")
-          else:
-              print("已是最新版本")
-          feed = f"https://raw.githubusercontent.com/{repo}/{branch}/repository.xml"
-          print(version, feed)
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
-              print(f"### Emby Beta {version}\n\n请将以下地址添加到 QNAP App Center\n\n`{feed}`\n\n[查看官方安装包]({url})", file=f)
+              changed = old != content
+              if changed:
+                  write_file(target, previous, content, "Update Emby Beta " + version)
+                  result = "已发布"
+              else:
+                  result = "已是最新"
+              # 首次部署验证清缓存链路。此后仅在文件更新或手动勾选时请求。
+              refresh = changed or record is None or os.getenv("FORCE_PURGE") == "yes"
+              if refresh:
+                  if changed:
+                      time.sleep(10)
+                  try:
+                      action = purge()
+                  except Exception as exc:
+                      print("jsDelivr purge:", type(exc).__name__, str(exc)[:200])
+                      action = "刷新请求失败"
+                  if action != "刷新成功":
+                      print("::warning::jsDelivr " + action + "，原软件源仍可按正常缓存周期更新")
+              cdn = verify(content, refresh)
+              if cdn != "XML 一致":
+                  print("::warning::jsDelivr " + cdn)
+          finally:
+              detail = f"软件源 {result} · 缓存 {action} · CDN {cdn}"
+              print(version, detail)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  print(f"### Emby Beta {version}\n\n{now:%Y-%m-%d %H:%M}（北京时间） · {detail}\n", file=f)
+                  print(f"QNAP App Center 订阅地址\n\n`{feed}`\n", file=f)
+                  if url:
+                      print(f"[官方安装包]({url})\n", file=f)
+                  print(f"[每月记录](https://github.com/{repo}/blob/{branch}/STATUS.md)", file=f)
+              monthly(record, version, result, action, cdn)
           PY
